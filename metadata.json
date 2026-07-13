@@ -1,0 +1,6 @@
+{
+  "name": "Web File Manager",
+  "description": "A modern web-based file explorer and manager featuring drag-and-drop, nested directories, move, rename, upload, download, file search, and live file editor.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

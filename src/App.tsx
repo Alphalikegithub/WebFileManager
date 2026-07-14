@@ -16,6 +16,16 @@ import {
   formatBytes,
   getRecursiveChildrenIds
 } from './utils/fsUtils';
+import {
+  buildVirtualFsFromDirectory,
+  getRealFileContent,
+  writeRealFileContent,
+  renameRealEntry,
+  moveRealEntry,
+  deleteRealEntry,
+  createRealFile,
+  createRealDirectory
+} from './utils/realFsUtils';
 import Sidebar from './components/Sidebar';
 import Breadcrumbs from './components/Breadcrumbs';
 import Dashboard from './components/Dashboard';
@@ -43,6 +53,12 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
   
+  // Real Local File System States
+  const [isRealFs, setIsRealFs] = useState(false);
+  const [realFs, setRealFs] = useState<FileSystem>({});
+  const [rootDirectoryHandle, setRootDirectoryHandle] = useState<FileSystemDirectoryHandle | null>(null);
+  const [realRootDirName, setRealRootDirName] = useState<string>('');
+
   // Drag and Drop & Modal State
   const [draggedNodeId, setDraggedNodeId] = useState<string | null>(null);
   const [movingNodeId, setMovingNodeId] = useState<string | null>(null);
@@ -77,6 +93,15 @@ export default function App() {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(newFs));
   };
 
+  const reloadRealFs = async (dirHandle: FileSystemDirectoryHandle) => {
+    try {
+      const scannedFs = await buildVirtualFsFromDirectory(dirHandle, null, 0, 500);
+      setRealFs(scannedFs);
+    } catch (err: any) {
+      showToast('同步物理文件夹失败: ' + err.message, 'error');
+    }
+  };
+
   // --- TOAST NOTIFICATIONS ---
   const showToast = (message: string, type: 'success' | 'error' = 'success') => {
     setToast({ message, type });
@@ -94,7 +119,8 @@ export default function App() {
   // Get nodes that should be displayed in current view
   const getVisibleNodes = (): FileNode[] => {
     let list: FileNode[] = [];
-    const allNodes = Object.values(fs) as FileNode[];
+    const currentFs = isRealFs ? realFs : fs;
+    const allNodes = Object.values(currentFs) as FileNode[];
 
     if (activeSection === 'trash') {
       // Show all files and directories in trash
@@ -110,7 +136,7 @@ export default function App() {
         .slice(0, 10);
     } else {
       // Standard path traversal
-      list = getChildren(fs, currentFolderId, false);
+      list = getChildren(currentFs, currentFolderId, false);
     }
 
     // Filter by Search Query if present
@@ -132,106 +158,247 @@ export default function App() {
 
   // --- OPERATIONS ---
 
-  // 1. Create Folder
-  const handleNewFolder = () => {
-    const defaultName = '新建文件夹';
-    const uniqueName = generateUniqueName(fs, currentFolderId, defaultName, 'directory');
-    
-    const newFolderId = `dir_${Date.now()}`;
-    const newFolder: FileNode = {
-      id: newFolderId,
-      name: uniqueName,
-      type: 'directory',
-      parentId: currentFolderId,
-      size: 0,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
+  // Real File System Mounting and Connection handlers
+  const handleMountRealFs = async () => {
+    try {
+      if (!(window as any).showDirectoryPicker) {
+        showToast('您的浏览器不支持 File System Access API。请使用 Chrome / Edge 浏览器并使用安全连接。', 'error');
+        return;
+      }
 
-    saveFs({
-      ...fs,
-      [newFolderId]: newFolder,
-    });
+      const dirHandle = await (window as any).showDirectoryPicker({
+        mode: 'readwrite'
+      });
+
+      setRootDirectoryHandle(dirHandle);
+      setRealRootDirName(dirHandle.name);
+      setIsRealFs(true);
+      setCurrentFolderId('real_root');
+      setActiveSection('all');
+      
+      showToast('正在加载本机文件夹结构...', 'success');
+      const scannedFs = await buildVirtualFsFromDirectory(dirHandle, null, 0, 500);
+      setRealFs(scannedFs);
+      showToast(`已成功连接本地文件夹: "${dirHandle.name}"`, 'success');
+    } catch (err: any) {
+      if (err.name === 'AbortError') {
+        return; // user cancelled
+      }
+      console.error(err);
+      showToast('无法读取本地目录。若处于预览 iframe 中，请点击右上角【新标签页打开】访问！', 'error');
+    }
+  };
+
+  const handleDisconnectRealFs = () => {
+    setIsRealFs(false);
+    setRootDirectoryHandle(null);
+    setRealRootDirName('');
+    setRealFs({});
+    setCurrentFolderId(null);
+    setActiveSection('all');
+    showToast('已断开物理硬盘连接，切换回虚拟演示模式');
+  };
+
+  const handleOpenFile = async (id: string) => {
+    if (isRealFs) {
+      const node = realFs[id];
+      if (node && node.type === 'file' && node.handle) {
+        try {
+          // Lazily load file contents from physical folder handle
+          const fileContent = await getRealFileContent(node.handle);
+          setRealFs(prev => ({
+            ...prev,
+            [id]: {
+              ...prev[id],
+              content: fileContent
+            }
+          }));
+          setPreviewNodeId(id);
+        } catch (err: any) {
+          showToast('无法读取本地文件: ' + err.message, 'error');
+        }
+      }
+    } else {
+      setPreviewNodeId(id);
+    }
+  };
+
+  // 1. Create Folder
+  const handleNewFolder = async () => {
+    const defaultName = '新建文件夹';
+    const currentFs = isRealFs ? realFs : fs;
+    const uniqueName = generateUniqueName(currentFs, currentFolderId, defaultName, 'directory');
     
-    showToast(`创建文件夹 "${uniqueName}" 成功`);
+    if (isRealFs) {
+      try {
+        const parentId = currentFolderId || 'real_root';
+        const parentNode = realFs[parentId];
+        const parentHandle = parentNode?.handle || rootDirectoryHandle;
+        
+        if (parentHandle) {
+          await createRealDirectory(parentHandle, uniqueName);
+          await reloadRealFs(rootDirectoryHandle!);
+          showToast(`已成功在本机创建文件夹 "${uniqueName}"`);
+        } else {
+          showToast('找不到目标物理父目录', 'error');
+        }
+      } catch (err: any) {
+        showToast('物理文件夹创建失败: ' + err.message, 'error');
+      }
+    } else {
+      const newFolderId = `dir_${Date.now()}`;
+      const newFolder: FileNode = {
+        id: newFolderId,
+        name: uniqueName,
+        type: 'directory',
+        parentId: currentFolderId,
+        size: 0,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+
+      saveFs({
+        ...fs,
+        [newFolderId]: newFolder,
+      });
+      showToast(`创建文件夹 "${uniqueName}" 成功`);
+    }
   };
 
   // 2. Create File
-  const handleNewFile = () => {
+  const handleNewFile = async () => {
     const defaultName = '未命名文件.txt';
-    const uniqueName = generateUniqueName(fs, currentFolderId, defaultName, 'file');
+    const currentFs = isRealFs ? realFs : fs;
+    const uniqueName = generateUniqueName(currentFs, currentFolderId, defaultName, 'file');
     
-    const newFileId = `file_${Date.now()}`;
-    const newFile: FileNode = {
-      id: newFileId,
-      name: uniqueName,
-      type: 'file',
-      parentId: currentFolderId,
-      mimeType: 'text/plain',
-      content: '',
-      size: 0,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
+    if (isRealFs) {
+      try {
+        const parentId = currentFolderId || 'real_root';
+        const parentNode = realFs[parentId];
+        const parentHandle = parentNode?.handle || rootDirectoryHandle;
+        
+        if (parentHandle) {
+          await createRealFile(parentHandle, uniqueName);
+          await reloadRealFs(rootDirectoryHandle!);
+          
+          const updatedScanned = await buildVirtualFsFromDirectory(rootDirectoryHandle!, null, 0, 500);
+          const newNode = Object.values(updatedScanned).find(n => n.parentId === parentId && n.name === uniqueName);
+          if (newNode) {
+            handleOpenFile(newNode.id);
+          }
+          showToast(`已成功在本机创建文件 "${uniqueName}"`);
+        } else {
+          showToast('找不到目标物理父目录', 'error');
+        }
+      } catch (err: any) {
+        showToast('物理文件创建失败: ' + err.message, 'error');
+      }
+    } else {
+      const newFileId = `file_${Date.now()}`;
+      const newFile: FileNode = {
+        id: newFileId,
+        name: uniqueName,
+        type: 'file',
+        parentId: currentFolderId,
+        mimeType: 'text/plain',
+        content: '',
+        size: 0,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
 
-    saveFs({
-      ...fs,
-      [newFileId]: newFile,
-    });
+      saveFs({
+        ...fs,
+        [newFileId]: newFile,
+      });
 
-    // Automatically open the new file inside our live editor preview
-    setPreviewNodeId(newFileId);
-    showToast(`新建文件 "${uniqueName}" 成功`);
+      setPreviewNodeId(newFileId);
+      showToast(`新建文件 "${uniqueName}" 成功`);
+    }
   };
 
   // 3. Rename File/Folder
-  const handleRename = (id: string, newName: string) => {
-    const node = fs[id];
+  const handleRename = async (id: string, newName: string) => {
+    const currentFs = isRealFs ? realFs : fs;
+    const node = currentFs[id];
     if (!node) return;
 
-    if (nameExistsInDir(fs, node.parentId, newName, id)) {
+    if (nameExistsInDir(currentFs, node.parentId, newName, id)) {
       showToast(`当前目录下已存在同名项目 "${newName}"`, 'error');
       return;
     }
 
-    const updatedNode = {
-      ...node,
-      name: newName,
-      updatedAt: new Date().toISOString(),
-    };
+    if (isRealFs) {
+      try {
+        if (node.handle) {
+          await renameRealEntry(node.handle, newName);
+          await reloadRealFs(rootDirectoryHandle!);
+          showToast(`物理重命名成功: "${newName}"`);
+        } else {
+          showToast('无法定位物理句柄', 'error');
+        }
+      } catch (err: any) {
+        showToast('物理重命名失败: ' + err.message, 'error');
+      }
+    } else {
+      const updatedNode = {
+        ...node,
+        name: newName,
+        updatedAt: new Date().toISOString(),
+      };
 
-    saveFs({
-      ...fs,
-      [id]: updatedNode,
-    });
+      saveFs({
+        ...fs,
+        [id]: updatedNode,
+      });
 
-    showToast(`成功重命名为 "${newName}"`);
+      showToast(`成功重命名为 "${newName}"`);
+    }
   };
 
   // 4. Move Node Direct Drop / Target Parent Selector
-  const handleMoveNodeDirectly = (sourceId: string, targetParentId: string | null) => {
-    const sourceNode = fs[sourceId];
+  const handleMoveNodeDirectly = async (sourceId: string, targetParentId: string | null) => {
+    const currentFs = isRealFs ? realFs : fs;
+    const sourceNode = currentFs[sourceId];
     if (!sourceNode) return;
 
-    // Check if target directory already contains a file with same name
-    if (nameExistsInDir(fs, targetParentId, sourceNode.name)) {
+    if (nameExistsInDir(currentFs, targetParentId, sourceNode.name)) {
       showToast(`目标文件夹已包含同名项目 "${sourceNode.name}"`, 'error');
       return;
     }
 
-    const updatedNode = {
-      ...sourceNode,
-      parentId: targetParentId,
-      updatedAt: new Date().toISOString(),
-    };
+    if (isRealFs) {
+      try {
+        const destParentId = targetParentId || 'real_root';
+        const destParentNode = realFs[destParentId];
+        const destHandle = destParentNode?.handle || rootDirectoryHandle;
 
-    saveFs({
-      ...fs,
-      [sourceId]: updatedNode,
-    });
+        if (sourceNode.handle && destHandle) {
+          await moveRealEntry(sourceNode.handle, destHandle);
+          await reloadRealFs(rootDirectoryHandle!);
+          const destName = targetParentId ? realFs[targetParentId]?.name : '根目录';
+          showToast(`成功移动 "${sourceNode.name}" 至 "${destName}"`);
+        } else {
+          showToast('找不到源文件句柄或目标目录句柄', 'error');
+        }
+      } catch (err: any) {
+        showToast('物理剪切失败: ' + err.message, 'error');
+      }
+    } else {
+      const updatedNode = {
+        ...sourceNode,
+        parentId: targetParentId,
+        updatedAt: new Date().toISOString(),
+      };
 
-    const destName = targetParentId ? fs[targetParentId]?.name : '根目录';
-    showToast(`成功移动 "${sourceNode.name}" 至 "${destName}"`);
+      saveFs({
+        ...fs,
+        [sourceId]: updatedNode,
+      });
+
+      const destName = targetParentId ? fs[targetParentId]?.name : '根目录';
+      showToast(`成功移动 "${sourceNode.name}" 至 "${destName}"`);
+    }
   };
 
   // 5. Move modal callback
@@ -241,35 +408,54 @@ export default function App() {
   };
 
   // 6. Delete / Recycle Node
-  const handleDelete = (id: string) => {
-    const node = fs[id];
+  const handleDelete = async (id: string) => {
+    const currentFs = isRealFs ? realFs : fs;
+    const node = currentFs[id];
     if (!node) return;
 
-    if (!node.isTrash) {
-      // 1. Move to Recycle Bin (Trash)
-      const updatedNode = {
-        ...node,
-        isTrash: true,
-        updatedAt: new Date().toISOString(),
-      };
-      saveFs({
-        ...fs,
-        [id]: updatedNode,
-      });
-      showToast(`已将 "${node.name}" 移到回收站`);
-    } else {
-      // 2. Permanent deletion
-      const copyFs = { ...fs };
-      if (node.type === 'directory') {
-        // Must delete all recursive children of directory as well
-        const descendantIds = getRecursiveChildrenIds(fs, id);
-        descendantIds.forEach(childId => {
-          delete copyFs[childId];
-        });
+    if (isRealFs) {
+      try {
+        const parentId = node.parentId || 'real_root';
+        const parentNode = realFs[parentId];
+        const parentHandle = parentNode?.handle || rootDirectoryHandle;
+
+        if (parentHandle) {
+          await deleteRealEntry(parentHandle, node.name);
+          await reloadRealFs(rootDirectoryHandle!);
+          showToast(`已永久删除物理文件/文件夹 "${node.name}"`);
+        } else {
+          showToast('找不到其父物理目录', 'error');
+        }
+      } catch (err: any) {
+        showToast('物理删除失败: ' + err.message, 'error');
       }
-      delete copyFs[id];
-      saveFs(copyFs);
-      showToast(`已永久删除项目 "${node.name}"`);
+    } else {
+      if (!node.isTrash) {
+        // 1. Move to Recycle Bin (Trash)
+        const updatedNode = {
+          ...node,
+          isTrash: true,
+          updatedAt: new Date().toISOString(),
+        };
+        saveFs({
+          ...fs,
+          [id]: updatedNode,
+        });
+        showToast(`已将 "${node.name}" 移到回收站`);
+      } else {
+        // 2. Permanent deletion
+        const copyFs = { ...fs };
+        if (node.type === 'directory') {
+          // Must delete all recursive children of directory as well
+          const descendantIds = getRecursiveChildrenIds(fs, id);
+          descendantIds.forEach(childId => {
+            delete copyFs[childId];
+          });
+        }
+        delete copyFs[id];
+        saveFs(copyFs);
+        showToast(`已永久删除项目 "${node.name}"`);
+      }
     }
   };
 
@@ -294,6 +480,11 @@ export default function App() {
 
   // 8. Empty Trash
   const handleEmptyTrash = () => {
+    if (isRealFs) {
+      showToast('真实文件夹模式下，没有虚拟垃圾桶，删除将直接生效！', 'error');
+      return;
+    }
+
     const copyFs = { ...fs };
     const allNodes = Object.values(fs) as FileNode[];
     const trashedNodes = allNodes.filter(node => node.isTrash);
@@ -319,39 +510,69 @@ export default function App() {
 
   // 9. Toggle Favorite Status
   const handleToggleFavorite = (id: string) => {
-    const node = fs[id];
+    const currentFs = isRealFs ? realFs : fs;
+    const node = currentFs[id];
     if (!node || node.type !== 'file') return;
 
-    const updatedNode = {
-      ...node,
-      isFavorite: !node.isFavorite,
-      updatedAt: new Date().toISOString(),
-    };
+    if (isRealFs) {
+      // Toggle favorite strictly in real state
+      const updatedNode = {
+        ...node,
+        isFavorite: !node.isFavorite,
+        updatedAt: new Date().toISOString(),
+      };
+      setRealFs({
+        ...realFs,
+        [id]: updatedNode
+      });
+      showToast(updatedNode.isFavorite ? `已收藏 "${node.name}"` : `已取消收藏 "${node.name}"`);
+    } else {
+      const updatedNode = {
+        ...node,
+        isFavorite: !node.isFavorite,
+        updatedAt: new Date().toISOString(),
+      };
 
-    saveFs({
-      ...fs,
-      [id]: updatedNode,
-    });
+      saveFs({
+        ...fs,
+        [id]: updatedNode,
+      });
 
-    showToast(updatedNode.isFavorite ? `已收藏 "${node.name}"` : `已取消收藏 "${node.name}"`);
+      showToast(updatedNode.isFavorite ? `已收藏 "${node.name}"` : `已取消收藏 "${node.name}"`);
+    }
   };
 
   // 10. Update/Save file text content inside live editor
-  const handleSaveFileContent = (id: string, content: string) => {
-    const node = fs[id];
-    if (!node) return;
+  const handleSaveFileContent = async (id: string, content: string) => {
+    if (isRealFs) {
+      try {
+        const node = realFs[id];
+        if (node && node.handle) {
+          await writeRealFileContent(node.handle, content);
+          await reloadRealFs(rootDirectoryHandle!);
+          showToast(`本机物理文件 "${node.name}" 保存成功`);
+        } else {
+          showToast('无法写入物理文件', 'error');
+        }
+      } catch (err: any) {
+        showToast('物理写入失败: ' + err.message, 'error');
+      }
+    } else {
+      const node = fs[id];
+      if (!node) return;
 
-    const updatedNode: FileNode = {
-      ...node,
-      content,
-      size: new Blob([content]).size, // accurate size in bytes
-      updatedAt: new Date().toISOString(),
-    };
+      const updatedNode: FileNode = {
+        ...node,
+        content,
+        size: new Blob([content]).size, // accurate size in bytes
+        updatedAt: new Date().toISOString(),
+      };
 
-    saveFs({
-      ...fs,
-      [id]: updatedNode,
-    });
+      saveFs({
+        ...fs,
+        [id]: updatedNode,
+      });
+    }
   };
 
   // 11. Native File Upload
@@ -359,79 +580,113 @@ export default function App() {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
+    const currentFs = isRealFs ? realFs : fs;
+
     Array.from(files).forEach((file: any) => {
-      // Enforce total 50MB space limit
-      if (totalSize + file.size > 50 * 1024 * 1024) {
-        showToast('存储空间已满！最大可用配额为 50MB。', 'error');
-        return;
+      if (!isRealFs) {
+        if (totalSize + file.size > 50 * 1024 * 1024) {
+          showToast('存储空间已满！最大可用配额为 50MB。', 'error');
+          return;
+        }
       }
 
       const reader = new FileReader();
       const isImage = file.type.startsWith('image/');
 
-      reader.onload = (event) => {
+      reader.onload = async (event) => {
         const fileContent = event.target?.result as string;
-        const uniqueName = generateUniqueName(fs, currentFolderId, file.name, 'file');
-        const newFileId = `file_uploaded_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        const uniqueName = generateUniqueName(currentFs, currentFolderId, file.name, 'file');
 
-        const newUploadedNode: FileNode = {
-          id: newFileId,
-          name: uniqueName,
-          type: 'file',
-          parentId: currentFolderId,
-          size: file.size,
-          mimeType: file.type || 'text/plain',
-          content: fileContent,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        };
+        if (isRealFs) {
+          try {
+            const parentId = currentFolderId || 'real_root';
+            const parentNode = realFs[parentId];
+            const parentHandle = parentNode?.handle || rootDirectoryHandle;
+            
+            if (parentHandle) {
+              const fileHandle = await createRealFile(parentHandle, uniqueName);
+              const writable = await fileHandle.createWritable();
+              await writable.write(file); // File is written directly as binary blob/stream!
+              await writable.close();
+              
+              await reloadRealFs(rootDirectoryHandle!);
+              showToast(`成功将 "${file.name}" 上传写入本机文件夹`);
+            } else {
+              showToast('未找到目标物理路径', 'error');
+            }
+          } catch (err: any) {
+            showToast('物理上传写入失败: ' + err.message, 'error');
+          }
+        } else {
+          const newFileId = `file_uploaded_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
 
-        setFs(prevFs => {
-          const nextFs = {
-            ...prevFs,
-            [newFileId]: newUploadedNode
+          const newUploadedNode: FileNode = {
+            id: newFileId,
+            name: uniqueName,
+            type: 'file',
+            parentId: currentFolderId,
+            size: file.size,
+            mimeType: file.type || 'text/plain',
+            content: fileContent,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
           };
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(nextFs));
-          return nextFs;
-        });
 
-        showToast(`成功上传本地文件 "${file.name}"`);
+          setFs(prevFs => {
+            const nextFs = {
+              ...prevFs,
+              [newFileId]: newUploadedNode
+            };
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(nextFs));
+            return nextFs;
+          });
+
+          showToast(`成功上传本地文件 "${file.name}"`);
+        }
       };
 
       if (isImage) {
-        // Read image files as base64 data url for direct visual display
         reader.readAsDataURL(file);
       } else {
-        // Read text/code files as plain text
         reader.readAsText(file);
       }
     });
   };
 
   // 12. Virtual File Download
-  const handleDownloadFile = (id: string) => {
-    const node = fs[id];
+  const handleDownloadFile = async (id: string) => {
+    const currentFs = isRealFs ? realFs : fs;
+    const node = currentFs[id];
     if (!node || node.type !== 'file') return;
 
-    const contentStr = node.content || '';
     let blob: Blob;
 
-    if (contentStr.startsWith('data:image/')) {
-      // Decode base64 back into binary blob for downloaded image files
+    if (isRealFs && node.handle) {
       try {
-        const base64Data = contentStr.split(',')[1];
-        const byteCharacters = atob(base64Data);
-        const byteNumbers = new Array(byteCharacters.length);
-        for (let i = 0; i < byteCharacters.length; i++) {
-          byteNumbers[i] = byteCharacters.charCodeAt(i);
-        }
-        const byteArray = new Uint8Array(byteNumbers);
-        blob = new Blob([byteArray], { type: node.mimeType });
-      } catch {
-        blob = new Blob([contentStr], { type: 'text/plain' });
+        const realFileObj = await node.handle.getFile();
+        blob = realFileObj;
+      } catch (err: any) {
+        showToast('获取物理文件失败: ' + err.message, 'error');
+        return;
       }
     } else {
-      blob = new Blob([contentStr], { type: node.mimeType || 'text/plain' });
+      const contentStr = node.content || '';
+      if (contentStr.startsWith('data:image/')) {
+        try {
+          const base64Data = contentStr.split(',')[1];
+          const byteCharacters = atob(base64Data);
+          const byteNumbers = new Array(byteCharacters.length);
+          for (let i = 0; i < byteCharacters.length; i++) {
+            byteNumbers[i] = byteCharacters.charCodeAt(i);
+          }
+          const byteArray = new Uint8Array(byteNumbers);
+          blob = new Blob([byteArray], { type: node.mimeType });
+        } catch {
+          blob = new Blob([contentStr], { type: 'text/plain' });
+        }
+      } else {
+        blob = new Blob([contentStr], { type: node.mimeType || 'text/plain' });
+      }
     }
 
     const url = URL.createObjectURL(blob);
@@ -443,7 +698,7 @@ export default function App() {
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
 
-    showToast(`正在为您下载文件 "${node.name}"...`);
+    showToast(`正在下载文件 "${node.name}"...`);
   };
 
   // Close Mobile sidebar when a link is clicked
@@ -486,7 +741,7 @@ export default function App() {
       {/* 3. RESPONSIVE SIDEBAR FOR DESKTOP */}
       <div className="hidden md:block h-full shrink-0">
         <Sidebar
-          fs={fs}
+          fs={isRealFs ? realFs : fs}
           currentFolderId={currentFolderId}
           setCurrentFolderId={handleNavigateFolder}
           activeSection={activeSection}
@@ -496,6 +751,10 @@ export default function App() {
           }}
           totalSizeFormatted={totalSizeFormatted}
           usedPercentage={usedPercentage}
+          isRealFs={isRealFs}
+          realRootDirName={realRootDirName}
+          onMountRealFs={handleMountRealFs}
+          onDisconnectRealFs={handleDisconnectRealFs}
         />
       </div>
 
@@ -516,7 +775,7 @@ export default function App() {
               <X className="h-5 w-5" />
             </button>
             <Sidebar
-              fs={fs}
+              fs={isRealFs ? realFs : fs}
               currentFolderId={currentFolderId}
               setCurrentFolderId={handleNavigateFolder}
               activeSection={activeSection}
@@ -526,6 +785,10 @@ export default function App() {
               }}
               totalSizeFormatted={totalSizeFormatted}
               usedPercentage={usedPercentage}
+              isRealFs={isRealFs}
+              realRootDirName={realRootDirName}
+              onMountRealFs={handleMountRealFs}
+              onDisconnectRealFs={handleDisconnectRealFs}
             />
           </div>
         </div>

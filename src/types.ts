@@ -10,6 +10,8 @@ export interface FileNode {
   updatedAt: string;
   isFavorite?: boolean;
   isTrash?: boolean;
+  handle?: any; // Browser FileSystemHandle
+  parentHandle?: any; // Browser FileSystemDirectoryHandle of its parent folder
 }
 
 export type FileSystem = Record<string, FileNode>;
